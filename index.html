@@ -729,7 +729,7 @@
     app.classList.toggle('rotL', rot === -90);
     app.classList.toggle('rotR', rot === 90);
     // the control layer is now aligned with the phone; turn the icons upright for the way it is held
-    const phys = lv.phys != null ? lv.phys : (land ? -rot : 0);
+    const phys = lv.phys != null ? lv.phys : (land ? rot : 0);
     app.style.setProperty('--spin', `${-phys}deg`);
     const compact = phys !== 0 && phys !== 180 ? 1 : 0;
     if (compact !== uiRot) {
