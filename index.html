@@ -70,8 +70,14 @@
   button.chip { cursor: pointer; }
   button.chip.active { background: var(--accent); color: #000; border-color: var(--accent); font-weight: 600; }
 
+  #app { position: fixed; left: 50%; top: 50%; width: 100vw; height: 100vh; transform: translate(-50%, -50%); pointer-events: none; }
+  #app > * { pointer-events: auto; }
+  #app.rotL { --safe-top: env(safe-area-inset-left, 0px); --safe-bottom: env(safe-area-inset-right, 0px); }
+  #app.rotR { --safe-top: env(safe-area-inset-right, 0px); --safe-bottom: env(safe-area-inset-left, 0px); }
+  #app.rotL .top, #app.rotR .top { padding-top: calc(var(--safe-top) + 30px); }
+  .spin { transform: rotate(var(--spin, 0deg)); transition: transform .3s; }
   .bottom {
-    position: fixed; left: 0; right: 0; bottom: 0; padding: 18px 28px calc(var(--safe-bottom) + 22px);
+    position: fixed; left: 0; right: 0; bottom: 0; padding: 18px 28px calc(var(--safe-bottom) + 52px);
     display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
     background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.6));
   }
@@ -85,7 +91,7 @@
     background: var(--accent); color: #000; font-size: 12px; font-weight: 700; line-height: 22px; padding: 0 6px;
   }
   #shutter {
-    width: 78px; height: 78px; border-radius: 50%; border: 5px solid #fff; background: transparent; padding: 4px;
+    width: 88px; height: 88px; border-radius: 50%; border: 5px solid #fff; background: transparent; padding: 5px;
   }
   #shutter::before { content: ""; display: block; width: 100%; height: 100%; border-radius: 50%; background: #fff; transition: transform .1s; }
   #shutter:active::before { transform: scale(.88); }
@@ -97,7 +103,7 @@
   }
   #switch svg { width: 28px; height: 28px; }
   #lenses {
-    position: fixed; left: 0; right: 0; bottom: calc(var(--safe-bottom) + 126px);
+    position: fixed; left: 0; right: 0; bottom: calc(var(--safe-bottom) + 172px);
     display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; padding: 0 12px;
   }
   #lenses button {
@@ -160,23 +166,25 @@
 <div id="ev"><span id="evVal">±0</span><div id="evBar"><div id="evKnob">☀</div></div></div>
 <div id="flash"></div>
 
+<div id="app">
 <div class="top">
-  <span class="chip" id="res">--</span>
-  <button class="chip" id="nr" aria-pressed="false" title="複数枚を合成してノイズを減らします">高画質 夜モード</button>
-  <button class="chip" id="geo" title="写真に位置情報を記録します">📍</button>
-  <button class="chip" id="help">?</button>
+  <span class="chip spin" id="res">--</span>
+  <button class="chip spin" id="nr" aria-pressed="false" title="複数枚を合成してノイズを減らします">高画質 夜モード</button>
+  <button class="chip spin" id="geo" title="写真に位置情報を記録します">📍</button>
+  <button class="chip spin" id="help">?</button>
 </div>
 
 <div id="lenses"></div>
 
 <div class="bottom">
-  <button id="thumb" aria-label="撮った写真"></button>
+  <button id="thumb" class="spin" aria-label="撮った写真"></button>
   <button id="shutter" aria-label="撮影"></button>
-  <button id="switch" aria-label="カメラ切替">
+  <button id="switch" class="spin" aria-label="カメラ切替">
     <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4 8h3l2-3h6l2 3h3v11H4z"/><path d="M9.5 13a3 3 0 0 1 5.2-2M14.5 13a3 3 0 0 1-5.2 2"/><path d="M14.7 9v2h-2M9.3 17v-2h2"/>
     </svg>
   </button>
+</div>
 </div>
 
 <div id="start">
@@ -675,11 +683,38 @@
     });
   }
 
+  // ---------- keep the controls where they are when the phone is turned ----------
+  let uiRot = 0; // degrees the control layer is rotated (0, -90, 90)
+  const shortLens = (l) => ({ '超広角 0.5×': '0.5×', '広角 1×': '1×', '自動（3眼）': '自動', '自動（広角＋超広角）': '自動', '自動（広角＋望遠）': '自動' }[l] || l);
+  function applyUiRotation() {
+    const W = window.innerWidth, H = window.innerHeight, land = W > H;
+    let rot = 0;
+    if (land) {
+      const a = typeof window.orientation === 'number' ? window.orientation : ((screen.orientation && screen.orientation.angle) || 90);
+      rot = (a === -90 || a === 270) ? 90 : -90;
+    }
+    const app = $('app');
+    Object.assign(app.style, {
+      width: (land ? H : W) + 'px', height: (land ? W : H) + 'px',
+      transform: `translate(-50%, -50%) rotate(${rot}deg)`,
+    });
+    app.classList.toggle('rotL', rot === -90);
+    app.classList.toggle('rotR', rot === 90);
+    app.style.setProperty('--spin', `${-rot}deg`);
+    if (rot !== uiRot) {
+      uiRot = rot;
+      $('nr').textContent = uiRot ? '🌙' : '高画質 夜モード';
+      if (state.stream) updateBadges();
+    }
+  }
+  window.addEventListener('resize', applyUiRotation);
+  window.addEventListener('orientationchange', () => setTimeout(applyUiRotation, 200));
+
   function updateBadges() {
     const z = swZoom();
     const w = Math.round(video.videoWidth / z), h = Math.round(video.videoHeight / z);
     const mp = (w * h / 1e6);
-    $('res').textContent = w ? `${w}×${h}（${mp.toFixed(1)}MP）` : '--';
+    $('res').textContent = w ? (uiRot ? `${mp.toFixed(1)}MP` : `${w}×${h}（${mp.toFixed(1)}MP）`) : '--';
     const tr = state.stream && state.stream.getVideoTracks()[0];
     renderLenses();
   }
@@ -713,8 +748,9 @@
       .sort((a, b) => a.order - b.order || a.i - b.i);
     const add = (label, i, zoom, on) => {
       const b = document.createElement('button');
-      b.textContent = label;
-      if (on) b.className = 'on';
+      b.textContent = uiRot ? shortLens(label) : label;
+      b.classList.add('spin');
+      if (on) b.classList.add('on');
       b.onclick = () => selectCamera(i, zoom);
       box.appendChild(b);
     };
@@ -1016,6 +1052,7 @@
     }
   });
 
+  applyUiRotation();
   $('startBtn').onclick = start;
   $('shutter').onclick = capture;
   $('switch').onclick = switchCamera;
