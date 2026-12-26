@@ -163,6 +163,7 @@
 <div class="top">
   <span class="chip" id="res">--</span>
   <button class="chip" id="nr" aria-pressed="false" title="複数枚を合成してノイズを減らします">高画質 夜モード</button>
+  <button class="chip" id="geo" title="写真に位置情報を記録します">📍</button>
   <button class="chip" id="help">?</button>
 </div>
 
@@ -208,6 +209,7 @@
   <b>使い方</b><br>
   ・保存ボタン →「画像を保存」で写真アプリに入ります<br>
   ・<b>高画質 夜モード</b>：暗い場所向け。数枚を重ねてザラつきを減らします。撮影中（約0.5秒）はスマホを動かさないでください<br>
+  ・<b>📍</b>：ONのとき写真に撮影場所を記録します（黄色＝位置を取得済み）。撮影日時は常に記録され、写真アプリにも引き継がれます<br>
   ・<b>水平器</b>：少し傾くと中央に線が出て、水平になると黄色の1本になります。真下に向けると＋マークが出て、2つが重なると真下です<br>
   ・<b>明るさ</b>：画面を上になぞると明るく、下になぞると暗くなります。ダブルタップで元に戻ります<br>
   ・シャッター上のボタンで使うカメラを選べます（超広角・望遠は対応機種のみ。「自動」はiPhoneが距離に合わせてレンズを切り替えます）<br>
@@ -250,8 +252,8 @@
     const label = (tr && tr.label || '').toLowerCase();
     return /front|前面|user|facetime/.test(label);
   };
-  function stamp() {
-    const d = new Date(), p = (n) => String(n).padStart(2, '0');
+  function stamp(ts) {
+    const d = new Date(ts || Date.now()), p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
   }
 
@@ -280,7 +282,7 @@
   const dbPut = (rec) => tx('readwrite', (s) => s.put(rec));
   const dbDel = (id) => tx('readwrite', (s) => s.delete(id));
   const dbAll = () => tx('readonly', (s) => s.getAll());
-  const toRec = (p) => ({ id: p.id, blob: p.blob, w: p.w, h: p.h, name: p.name, saved: p.saved, ts: p.ts });
+  const toRec = (p) => ({ id: p.id, blob: p.blob, w: p.w, h: p.h, name: p.name, saved: p.saved, ts: p.ts, geo: p.geo || null, exif: !!p.exif });
 
   async function loadPhotos() {
     try {
@@ -290,7 +292,134 @@
     } catch (e) { toast('保存領域を開けませんでした'); }
     renderThumb();
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
+    upgradeOldPhotos();
   }
+
+  // Photos taken before EXIF support: add the shooting date in the background
+  async function upgradeOldPhotos() {
+    for (const p of state.photos.filter((x) => !x.exif)) {
+      try {
+        const blob = await withExif(p.blob, p.ts, p.geo);
+        URL.revokeObjectURL(p.url);
+        p.blob = blob; p.url = URL.createObjectURL(blob); p.exif = true;
+        await dbPut(toRec(p));
+      } catch (_) {}
+    }
+    renderThumb();
+  }
+
+  // ---------- EXIF (shooting date / location) ----------
+  // Builds a minimal little-endian EXIF block and inserts it right after the JPEG SOI marker.
+  function buildExif(ts, geo) {
+    const d = new Date(ts), z = (n, l = 2) => String(n).padStart(l, '0');
+    const dt = `${d.getFullYear()}:${z(d.getMonth() + 1)}:${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`;
+    const off = -d.getTimezoneOffset(), sign = off >= 0 ? '+' : '-';
+    const tz = `${sign}${z(Math.floor(Math.abs(off) / 60))}:${z(Math.abs(off) % 60)}`;
+    const sub = z(d.getMilliseconds(), 3);
+    const A = (str) => ({ type: 2, count: str.length + 1, bytes: [...str].map((c) => c.charCodeAt(0)).concat(0) });
+    const S = (v) => ({ type: 3, count: 1, short: v });
+    const L = (v) => ({ type: 4, count: 1, long: v });
+    const B = (arr) => ({ type: 1, count: arr.length, bytes: arr });
+    const R = (pairs) => ({ type: 5, count: pairs.length, rationals: pairs });
+
+    const ifd0 = { 0x0112: S(1), 0x0131: A('Silent Camera'), 0x0132: A(dt), 0x8769: L(0) };
+    const exif = { 0x9003: A(dt), 0x9004: A(dt), 0x9010: A(tz), 0x9011: A(tz), 0x9012: A(tz), 0x9291: A(sub) };
+    let gps = null;
+    if (geo) {
+      ifd0[0x8825] = L(0);
+      const dms = (v) => {
+        v = Math.abs(v);
+        const deg = Math.floor(v), mf = (v - deg) * 60, min = Math.floor(mf), sec = Math.round((mf - min) * 60 * 10000);
+        return [[deg, 1], [min, 1], [sec, 10000]];
+      };
+      const u = new Date(geo.t || ts);
+      gps = {
+        0x0000: B([2, 3, 0, 0]),
+        0x0001: A(geo.lat >= 0 ? 'N' : 'S'), 0x0002: R(dms(geo.lat)),
+        0x0003: A(geo.lon >= 0 ? 'E' : 'W'), 0x0004: R(dms(geo.lon)),
+        0x0007: R([[u.getUTCHours(), 1], [u.getUTCMinutes(), 1], [u.getUTCSeconds(), 1]]),
+        0x001D: A(`${u.getUTCFullYear()}:${z(u.getUTCMonth() + 1)}:${z(u.getUTCDate())}`),
+      };
+      if (geo.alt != null && isFinite(geo.alt)) {
+        gps[0x0005] = B([geo.alt < 0 ? 1 : 0]);
+        gps[0x0006] = R([[Math.round(Math.abs(geo.alt) * 100), 100]]);
+      }
+      if (geo.acc != null && isFinite(geo.acc)) gps[0x001F] = R([[Math.round(geo.acc * 100), 100]]);
+    }
+
+    const sizeOf = (e) => ({ 1: 1, 2: 1, 3: 2, 4: 4, 5: 8 }[e.type] * e.count);
+    const ifdLen = (ifd) => {
+      const tags = Object.keys(ifd);
+      let data = 0;
+      for (const t of tags) { const n = sizeOf(ifd[t]); if (n > 4) data += n + (n & 1); }
+      return 2 + tags.length * 12 + 4 + data;
+    };
+    const o0 = 8, oE = o0 + ifdLen(ifd0), oG = oE + ifdLen(exif);
+    ifd0[0x8769] = L(oE);
+    if (gps) ifd0[0x8825] = L(oG);
+    const total = oG + (gps ? ifdLen(gps) : 0);
+    const buf = new ArrayBuffer(total), dv = new DataView(buf);
+    dv.setUint16(0, 0x4949); dv.setUint16(2, 42, true); dv.setUint32(4, o0, true);
+    const writeIfd = (ifd, start) => {
+      const tags = Object.keys(ifd).map(Number).sort((a, b) => a - b);
+      let p = start, data = start + 2 + tags.length * 12 + 4;
+      dv.setUint16(p, tags.length, true); p += 2;
+      for (const t of tags) {
+        const e = ifd[t], n = sizeOf(e);
+        dv.setUint16(p, t, true); dv.setUint16(p + 2, e.type, true); dv.setUint32(p + 4, e.count, true);
+        let at = p + 8;
+        if (n > 4) { dv.setUint32(p + 8, data, true); at = data; data += n + (n & 1); }
+        if (e.bytes) e.bytes.forEach((b, i) => dv.setUint8(at + i, b));
+        else if (e.type === 3) dv.setUint16(at, e.short, true);
+        else if (e.type === 4) dv.setUint32(at, e.long, true);
+        else if (e.rationals) e.rationals.forEach(([a, b], i) => { dv.setUint32(at + i * 8, a, true); dv.setUint32(at + i * 8 + 4, b, true); });
+        p += 12;
+      }
+      dv.setUint32(p, 0, true); // no next IFD
+    };
+    writeIfd(ifd0, o0); writeIfd(exif, oE); if (gps) writeIfd(gps, oG);
+    const tiff = new Uint8Array(buf);
+    const seg = new Uint8Array(4 + 6 + tiff.length);
+    const len = 2 + 6 + tiff.length;
+    seg.set([0xFF, 0xE1, len >> 8, len & 0xFF, 0x45, 0x78, 0x69, 0x66, 0, 0]);
+    seg.set(tiff, 10);
+    return seg;
+  }
+  async function withExif(blob, ts, geo) {
+    const src = new Uint8Array(await blob.arrayBuffer());
+    if (src[0] !== 0xFF || src[1] !== 0xD8) return blob;
+    // skip an existing EXIF block if present
+    let rest = 2;
+    if (src[2] === 0xFF && src[3] === 0xE1 && src[6] === 0x45 && src[7] === 0x78) rest = 4 + ((src[4] << 8) | src[5]);
+    return new Blob([src.subarray(0, 2), buildExif(ts, geo), src.subarray(rest)], { type: 'image/jpeg' });
+  }
+
+  // ---------- location ----------
+  const geoState = { on: true, fix: null, watch: null };
+  try { geoState.on = localStorage.getItem('sc_geo') !== '0'; } catch (_) {}
+  function renderGeo() {
+    const b = $('geo');
+    b.classList.toggle('active', geoState.on && !!geoState.fix);
+    b.style.opacity = geoState.on ? 1 : .45;
+    b.textContent = geoState.on ? '📍' : '📍OFF';
+  }
+  function startGeo() {
+    stopGeo();
+    if (!geoState.on || !navigator.geolocation) { renderGeo(); return; }
+    geoState.watch = navigator.geolocation.watchPosition((pos) => {
+      const c = pos.coords;
+      geoState.fix = { lat: c.latitude, lon: c.longitude, alt: c.altitude, acc: c.accuracy, t: pos.timestamp };
+      renderGeo();
+    }, (err) => {
+      if (err.code === 1) { toast('位置情報が許可されていません（設定 → Safari → 位置情報）'); geoState.on = false; renderGeo(); }
+    }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
+    renderGeo();
+  }
+  function stopGeo() {
+    if (geoState.watch != null) navigator.geolocation.clearWatch(geoState.watch);
+    geoState.watch = null; geoState.fix = null;
+  }
+  const currentGeo = () => (geoState.on && geoState.fix && Date.now() - geoState.fix.t < 120000 ? { ...geoState.fix } : null);
 
   async function updateUsage() {
     const total = state.photos.length, unsaved = state.photos.filter((p) => !p.saved).length;
@@ -685,6 +814,7 @@
 
   async function capture() {
     if (state.busy || !video.videoWidth) return;
+    const shotTs = Date.now();
     state.busy = true;
     $('shutter').classList.add('busy');
     const z = swZoom();
@@ -721,9 +851,12 @@
         applySwEv(out);
         ctx.putImageData(out, 0, 0);
       }
-      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.95));
-      if (!blob) throw new Error('encode failed');
-      addPhoto(blob, w, h);
+      const raw = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.95));
+      if (!raw) throw new Error('encode failed');
+      const geo = currentGeo();
+      let blob = raw, exif = false;
+      try { blob = await withExif(raw, shotTs, geo); exif = true; } catch (_) {}
+      addPhoto(blob, w, h, shotTs, geo, exif);
     } catch (e) {
       toast('撮影に失敗しました');
     } finally {
@@ -737,10 +870,9 @@
     requestAnimationFrame(() => requestAnimationFrame(() => f.classList.remove('on')));
   }
 
-  async function addPhoto(blob, w, h) {
-    const ts = Date.now();
-    const p = { id: ts + '-' + Math.random().toString(36).slice(2, 7), blob, w, h,
-      name: `IMG_${stamp()}_${String(ts).slice(-3)}.jpg`, saved: false, ts, url: URL.createObjectURL(blob) };
+  async function addPhoto(blob, w, h, ts, geo, exif) {
+    const p = { id: ts + '-' + Math.random().toString(36).slice(2, 7), blob, w, h, geo, exif,
+      name: `IMG_${stamp(ts)}_${String(ts).slice(-3)}.jpg`, saved: false, ts, url: URL.createObjectURL(blob) };
     state.photos.push(p);
     renderThumb();
     try { await dbPut(toRec(p)); }
@@ -769,7 +901,7 @@
     $('gImg').src = p.url;
     $('gTitle').textContent = `${state.sel + 1} / ${state.photos.length}`;
     const d = new Date(p.ts), z = (n) => String(n).padStart(2, '0');
-    $('info').textContent = `${d.getMonth() + 1}/${d.getDate()} ${z(d.getHours())}:${z(d.getMinutes())}・${p.w}×${p.h}・${(p.blob.size / 1024 / 1024).toFixed(1)}MB・` + (p.saved ? '写真アプリに保存済み ✓' : '未保存');
+    $('info').textContent = `${d.getMonth() + 1}/${d.getDate()} ${z(d.getHours())}:${z(d.getMinutes())}・${p.w}×${p.h}・${(p.blob.size / 1024 / 1024).toFixed(1)}MB・` + (p.geo ? '📍・' : '') + (p.saved ? '写真アプリに保存済み ✓' : '未保存');
     const strip = $('strip');
     strip.innerHTML = '';
     state.photos.forEach((ph, k) => {
@@ -862,6 +994,7 @@
       await loadPhotos();
       await levelP;
       placeLevel();
+      startGeo();
       $('start').style.display = 'none';
       try { if (!localStorage.getItem('sc_tip')) { $('tip').classList.add('open'); localStorage.setItem('sc_tip', '1'); } } catch (_) {}
     } catch (e) {
@@ -897,6 +1030,12 @@
     $('nr').classList.toggle('active', state.nr);
     $('nr').setAttribute('aria-pressed', String(state.nr));
     toast(state.nr ? '夜モードON：撮影中は動かさないでください' : '夜モードOFF');
+  };
+  $('geo').onclick = () => {
+    geoState.on = !geoState.on;
+    try { localStorage.setItem('sc_geo', geoState.on ? '1' : '0'); } catch (_) {}
+    if (geoState.on) startGeo(); else { stopGeo(); renderGeo(); }
+    toast(geoState.on ? '位置情報ON：写真に撮影場所を記録します' : '位置情報OFF');
   };
   $('help').onclick = () => $('tip').classList.add('open');
   $('tipClose').onclick = () => $('tip').classList.remove('open');
