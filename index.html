@@ -59,7 +59,7 @@
   #flash.on { opacity: .8; transition: none; }
 
   .top {
-    position: fixed; left: 0; right: 0; top: 0; padding: calc(var(--safe-top) + 10px) 14px 10px;
+    position: absolute; left: 0; right: 0; top: 0; padding: calc(var(--safe-top) + 10px) 14px 10px;
     display: flex; gap: 8px; align-items: center; justify-content: space-between;
     background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0));
   }
@@ -77,7 +77,7 @@
   #app.rotL .top, #app.rotR .top { padding-top: calc(var(--safe-top) + 30px); }
   .spin { transform: rotate(var(--spin, 0deg)); transition: transform .3s; }
   .bottom {
-    position: fixed; left: 0; right: 0; bottom: 0; padding: 18px 28px calc(var(--safe-bottom) + 52px);
+    position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 28px calc(var(--safe-bottom) + 52px);
     display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
     background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.6));
   }
@@ -103,7 +103,7 @@
   }
   #switch svg { width: 28px; height: 28px; }
   #lenses {
-    position: fixed; left: 0; right: 0; bottom: calc(var(--safe-bottom) + 172px);
+    position: absolute; left: 0; right: 0; bottom: calc(var(--safe-bottom) + 172px);
     display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; padding: 0 12px;
   }
   #lenses button {
@@ -318,7 +318,7 @@
 
   // ---------- EXIF (shooting date / location) ----------
   // Builds a minimal little-endian EXIF block and inserts it right after the JPEG SOI marker.
-  function buildExif(ts, geo) {
+  function buildExif(ts, geo, orient = 1) {
     const d = new Date(ts), z = (n, l = 2) => String(n).padStart(l, '0');
     const dt = `${d.getFullYear()}:${z(d.getMonth() + 1)}:${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`;
     const off = -d.getTimezoneOffset(), sign = off >= 0 ? '+' : '-';
@@ -330,7 +330,7 @@
     const B = (arr) => ({ type: 1, count: arr.length, bytes: arr });
     const R = (pairs) => ({ type: 5, count: pairs.length, rationals: pairs });
 
-    const ifd0 = { 0x0112: S(1), 0x0131: A('Silent Camera'), 0x0132: A(dt), 0x8769: L(0) };
+    const ifd0 = { 0x0112: S(orient), 0x0131: A('Silent Camera'), 0x0132: A(dt), 0x8769: L(0) };
     const exif = { 0x9003: A(dt), 0x9004: A(dt), 0x9010: A(tz), 0x9011: A(tz), 0x9012: A(tz), 0x9291: A(sub) };
     let gps = null;
     if (geo) {
@@ -393,13 +393,13 @@
     seg.set(tiff, 10);
     return seg;
   }
-  async function withExif(blob, ts, geo) {
+  async function withExif(blob, ts, geo, orient = 1) {
     const src = new Uint8Array(await blob.arrayBuffer());
     if (src[0] !== 0xFF || src[1] !== 0xD8) return blob;
     // skip an existing EXIF block if present
     let rest = 2;
     if (src[2] === 0xFF && src[3] === 0xE1 && src[6] === 0x45 && src[7] === 0x78) rest = 4 + ((src[4] << 8) | src[5]);
-    return new Blob([src.subarray(0, 2), buildExif(ts, geo), src.subarray(rest)], { type: 'image/jpeg' });
+    return new Blob([src.subarray(0, 2), buildExif(ts, geo, orient), src.subarray(rest)], { type: 'image/jpeg' });
   }
 
   // ---------- location ----------
@@ -505,7 +505,20 @@
   }
 
   // ---------- level (horizon / top-down) ----------
-  const lv = { u: null, center: [0, 0], okSince: 0 };
+  const lv = { u: null, center: [0, 0], okSince: 0, phys: null };
+  // Physical orientation from gravity: 0 = portrait, -90 = turned left (top to the left), 90 = turned right, 180 = upside down
+  function updatePhys() {
+    const [ux, uy] = lv.u;
+    if (Math.hypot(ux, uy) < 0.45) return; // lying flat: keep the last orientation
+    const phi = Math.atan2(uy, ux) / DEG - 90;
+    let cand = Math.round(phi / 90) * 90;
+    let diff = phi - cand;
+    cand = ((cand + 540) % 360) - 180; if (cand === -180) cand = 180;
+    if (cand === lv.phys) return;
+    if (lv.phys != null && Math.abs(diff) > 30) return; // hysteresis
+    lv.phys = cand;
+    applyUiRotation();
+  }
   function placeLevel() {
     const g = $('grid');
     const W = window.innerWidth, H = window.innerHeight;
@@ -526,6 +539,7 @@
     const raw = [-Math.sin(g) * Math.cos(b), Math.sin(b), Math.cos(g) * Math.cos(b)];
     if (!lv.u) lv.u = raw;
     else for (let i = 0; i < 3; i++) lv.u[i] += (raw[i] - lv.u[i]) * 0.3; // smoothing
+    updatePhys();
     drawLevel();
   }
   function drawLevel() {
@@ -684,7 +698,21 @@
   }
 
   // ---------- keep the controls where they are when the phone is turned ----------
-  let uiRot = 0; // degrees the control layer is rotated (0, -90, 90)
+  let uiRot = 0; // 1 when the phone is held sideways (compact labels)
+  // Degrees (clockwise) the photo must be turned to be upright: phone orientation minus page orientation
+  function photoTurn() {
+    const W = window.innerWidth, H = window.innerHeight;
+    let page = 0;
+    if (W > H) {
+      const a = typeof window.orientation === 'number' ? window.orientation : ((screen.orientation && screen.orientation.angle) || 90);
+      page = (a === -90 || a === 270) ? 90 : -90;
+    }
+    if (lv.phys == null) return 0;
+    let t = lv.phys - page;
+    t = ((t + 540) % 360) - 180; if (t === -180) t = 180;
+    return t;
+  }
+  const turnToExif = (t) => ({ 0: 1, 90: 6, 180: 3, '-90': 8 }[t] || 1);
   const shortLens = (l) => ({ '超広角 0.5×': '0.5×', '広角 1×': '1×', '自動（3眼）': '自動', '自動（広角＋超広角）': '自動', '自動（広角＋望遠）': '自動' }[l] || l);
   function applyUiRotation() {
     const W = window.innerWidth, H = window.innerHeight, land = W > H;
@@ -700,9 +728,12 @@
     });
     app.classList.toggle('rotL', rot === -90);
     app.classList.toggle('rotR', rot === 90);
-    app.style.setProperty('--spin', `${-rot}deg`);
-    if (rot !== uiRot) {
-      uiRot = rot;
+    // the control layer is now aligned with the phone; turn the icons upright for the way it is held
+    const phys = lv.phys != null ? lv.phys : (land ? -rot : 0);
+    app.style.setProperty('--spin', `${-phys}deg`);
+    const compact = phys !== 0 && phys !== 180 ? 1 : 0;
+    if (compact !== uiRot) {
+      uiRot = compact;
       $('nr').textContent = uiRot ? '🌙' : '高画質 夜モード';
       if (state.stream) updateBadges();
     }
@@ -851,6 +882,7 @@
   async function capture() {
     if (state.busy || !video.videoWidth) return;
     const shotTs = Date.now();
+    const turn = photoTurn();
     state.busy = true;
     $('shutter').classList.add('busy');
     const z = swZoom();
@@ -891,8 +923,9 @@
       if (!raw) throw new Error('encode failed');
       const geo = currentGeo();
       let blob = raw, exif = false;
-      try { blob = await withExif(raw, shotTs, geo); exif = true; } catch (_) {}
-      addPhoto(blob, w, h, shotTs, geo, exif);
+      try { blob = await withExif(raw, shotTs, geo, turnToExif(turn)); exif = true; } catch (_) {}
+      const side = exif && (turn === 90 || turn === -90);
+      addPhoto(blob, side ? h : w, side ? w : h, shotTs, geo, exif);
     } catch (e) {
       toast('撮影に失敗しました');
     } finally {
